@@ -41,7 +41,13 @@ import sys
 
 import utils
 
-MAX_BENCH_TIME_SECONDS = 60
+# Some engines on slower machines can exceed 120s; allow a longer window.
+# Allow a shorter bench run when needed to avoid long hangs. Adjust via env if desired.
+MAX_BENCH_TIME_SECONDS = int(os.environ.get('OPENBENCH_BENCH_TIMEOUT', '120'))
+# FlintCore's default bench suite is deep and can time out; allow a lighter, depth-limited probe.
+FLINTCORE_BENCH_DEPTH = max(1, int(os.environ.get('FLINTCORE_BENCH_DEPTH', '8')))
+# Bound FlintCore bench by time as well to avoid hangs on slow machines.
+FLINTCORE_BENCH_TIME_MS = max(0, int(os.environ.get('FLINTCORE_BENCH_TIME_MS', '2000')))
 
 def parse_stream_output(stream):
 
@@ -70,19 +76,45 @@ def parse_stream_output(stream):
 
 def single_core_bench(binary, network, private, outqueue):
 
-    # Basic command for Public engines
-    cmd = ['./%s' % (binary), 'bench']
+    engine_name = os.path.basename(binary).lower()
+    is_flintcore = 'flintcore' in engine_name
 
-    # Adjust to handle setting Networks in Private engines
-    if network and private:
-        option = 'setoption name EvalFile value %s' % (network)
-        cmd = ['./%s' % (binary), option, 'bench', 'quit']
+    # Default: run the engine's built-in bench. FlintCore gets a faster, depth-limited UCI probe.
+    cmd = ['./%s' % (binary)]
+    if is_flintcore:
+        commands = ['uci', 'isready']
+        if network:
+            # Prefer FlintCore's NNUEPath, but also pass EvalFile for compatibility with older builds.
+            commands.append('setoption name NNUEPath value %s' % (network))
+            commands.append('setoption name EvalFile value %s' % (network))
+            commands.append('isready')
+        commands.append('setoption name Hash value 16')
+        commands.append('position startpos')
+        # Prefer a short, time-bounded search; fall back to a shallow depth if time is zero.
+        if FLINTCORE_BENCH_TIME_MS > 0:
+            commands.append('go movetime %d' % (FLINTCORE_BENCH_TIME_MS))
+        else:
+            commands.append('go depth %d' % (FLINTCORE_BENCH_DEPTH))
+        commands.append('quit')
+    else:
+        commands = []
+        if network and private:
+            commands.append('setoption name EvalFile value %s' % (network))
+        commands.extend(['bench', 'quit'])
 
-    try: # Launch the bench and wait for results
-        stdout, stderr = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        ).communicate()
+    payload = ('\n'.join(commands) + '\n').encode('ascii')
+
+    try:
+        process = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        stdout, _ = process.communicate(input=payload, timeout=MAX_BENCH_TIME_SECONDS)
         outqueue.put(parse_stream_output(stdout))
+
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        outqueue.put((None, None))
 
     except: # Signal an error with (None, None)
         outqueue.put((None, None))

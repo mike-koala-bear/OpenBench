@@ -380,7 +380,12 @@ def collect_github_info(errors, request, field):
     base    = request.POST['%s_repo' % (field)].replace('github.com', 'api.github.com/repos')
     engine  = request.POST['%s_engine' % (field)]
     private = OpenBench.config.OPENBENCH_CONFIG['engines'][engine]['private']
+    # Use PAT if available; required for private repos even if engine is marked public.
     headers = {}
+    try:
+        headers = OpenBench.utils.read_git_credentials(engine) or {}
+    except Exception:
+        headers = {}
 
     ## Step 1: Verify the target of the API requests
     ## [A] We will not attempt to reach any site other than api.github.com
@@ -413,23 +418,48 @@ def collect_github_info(errors, request, field):
 
     try: # Fetch data from the Github API
 
+        def fetch_json(url):
+            response = requests.get(url, headers=headers)
+            try: data = response.json()
+            except: data = None
+            if response.status_code != 200 or data is None:
+                errors.append('Github API error (%s) while fetching %s' % (response.status_code, url))
+                return None
+            if isinstance(data, dict) and 'message' in data and data['message'].lower() == 'not found':
+                return None
+            return data
+
         # Lookup branch or commit sha, but will fail for tags
         url  = OpenBench.utils.path_join(base, 'commits' if bysha else 'branches', branch)
-        data = requests.get(url, headers=headers).json()
-
-        # Check to see if the branch name was actually a tag name
-        if not bysha and 'commit' not in data:
+        data = fetch_json(url)
+        if data is None and not bysha:
+            # Could be a tag; try commits/<branch>
             url  = OpenBench.utils.path_join(base, 'commits', branch)
-            data = requests.get(url, headers=headers).json()
+            data = fetch_json(url)
+        if data is None and branch == 'master':
+            # Fallback: many repos now use main
+            url  = OpenBench.utils.path_join(base, 'branches', 'main')
+            data = fetch_json(url)
+            if data and 'commit' in data:
+                branch = 'main'
+        if data is None:
+            raise Exception('Unable to fetch branch/commit')
 
         # Actual branches have to go one layer deeper
-        elif not bysha: data = data['commit']
+        if not bysha:
+            if 'commit' not in data:
+                raise Exception('Branch payload missing commit object')
+            data = data['commit']
 
         # Check that all the data we need going forward is present
-        assert 'message' in data['commit'] and 'sha' in data
-        assert private or 'sha' in data['commit']['tree']
+        if not isinstance(data, dict) or 'commit' not in data or 'sha' not in data:
+            raise Exception('Commit payload missing fields')
+        if 'message' not in data['commit']:
+            raise Exception('Commit payload missing message')
+        if not private and ('tree' not in data['commit'] or 'sha' not in data['commit']['tree']):
+            raise Exception('Commit tree sha missing')
 
-    except: # Unable to find for whatever reason
+    except Exception as exc: # Unable to find for whatever reason
         traceback.print_exc()
         errors.append('%s could not be found' % (branch or 'Branch'))
         return (None, None)
@@ -473,6 +503,12 @@ def determine_bench(request, field, message):
     try:
         benches = re.findall('(?:BENCH|NODES)[ :=]+([0-9,]+)', message, re.IGNORECASE)
         return int(benches[-1].replace(',', ''))
+    except: pass
+
+    # Fallback to engine default nps if provided in config
+    try:
+        engine = request.POST.get('{0}_engine'.format(field))
+        return int(OpenBench.config.OPENBENCH_CONFIG['engines'][engine]['nps'])
     except: return None
 
 def fetch_artifact_url(base, engine, headers, sha):

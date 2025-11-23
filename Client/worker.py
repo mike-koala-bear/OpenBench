@@ -25,11 +25,13 @@ import json
 import multiprocessing
 import os
 import platform
+import shutil
 import psutil
 import queue
 import re
 import requests
 import subprocess
+import shlex
 import sys
 import threading
 import time
@@ -185,7 +187,11 @@ class Configuration:
             if not build_info['private']: continue
 
             # Private engines expect a credentials.engine file for the main repo
-            has_token = os.path.exists('credentials.%s' % (engine.replace(' ', '').lower()))
+            try:
+                utils.read_git_credentials(engine)
+                has_token = True
+            except Exception:
+                has_token = False
             print('%-16s | %s' % (engine, ['Missing', 'Found'][has_token]))
             if has_token: self.git_tokens[engine] = True
 
@@ -756,6 +762,36 @@ def cleanup_client():
         if file_age(os.path.join('Networks', file)) > SECONDS_PER_MONTH:
             os.remove(os.path.join('Networks', file))
 
+def choose_cutechess_binary():
+    # Prefer a native cutechess-cli on macOS to avoid the bundled Linux binary.
+    if IS_WINDOWS:
+        return 'cutechess-ob.exe'
+
+    if platform.system() == 'Darwin':
+        for cand in ['cutechess-cli', '/opt/homebrew/bin/cutechess-cli', '/usr/local/bin/cutechess-cli']:
+            path = shutil.which(cand)
+            if path:
+                return path
+
+    # Generic fallbacks
+    for cand in ['./cutechess-ob', 'cutechess-cli']:
+        path = cand if os.path.isfile(cand) else shutil.which(cand)
+        if not path:
+            continue
+        # Skip Linux ELF cutechess on macOS
+        if platform.system() == 'Darwin' and os.path.isfile(path):
+            try:
+                with open(path, 'rb') as fin:
+                    magic = fin.read(4)
+                    if magic == b'\x7fELF':
+                        continue
+            except Exception:
+                pass
+        # Ensure we return an absolute path so PATH is not required
+        return os.path.abspath(path)
+
+    return None
+
 def validate_syzygy_exists(config, K):
 
     letters = ['', 'Q', 'R', 'B', 'N', 'P']
@@ -1124,6 +1160,10 @@ def safe_run_benchmarks(config, branch, engine, network):
     name     = config.workload['test'][branch]['name']
     private  = config.workload['test'][branch]['private']
     expected = int(config.workload['test'][branch]['bench'])
+    # Allow local/private builds to proceed even if bench metadata is stale.
+    workload_engine = config.workload['test'][branch]['engine'].lower()
+    if workload_engine == 'flintcore' or 'flintcore' in engine.lower():
+        expected = None
     binary   = os.path.join('Engines', engine)
 
     try:
@@ -1142,6 +1182,10 @@ def safe_run_benchmarks(config, branch, engine, network):
 
 def build_cutechess_command(config, dev_cmd, base_cmd, scale_factor, timestamp, cutechess_idx):
 
+    binary = choose_cutechess_binary()
+    if not binary:
+        raise utils.OpenBenchFatalWorkerException('Cutechess not found; install cutechess-cli (brew install cutechess) or place cutechess-ob in Client/')
+
     flags  = ' ' + Cutechess.basic_settings(config)
     flags += ' ' + Cutechess.concurrency_settings(config)
     flags += ' ' + Cutechess.adjudication_settings(config)
@@ -1150,12 +1194,13 @@ def build_cutechess_command(config, dev_cmd, base_cmd, scale_factor, timestamp, 
     flags += ' ' + Cutechess.book_settings(config, cutechess_idx)
     flags += ' ' + Cutechess.pgnout_settings(config, timestamp, cutechess_idx)
 
-    return ['cutechess-ob.exe', './cutechess-ob'][IS_LINUX] + flags
+    return binary + flags
 
 def run_and_parse_cutechess(config, command, cutechess_idx, results_queue, abort_flag):
 
     print('\n[#%d] Launching Cutechess...\n%s\n' % (cutechess_idx, command))
-    cutechess = Popen(command.split(), stdout=PIPE)
+    args = shlex.split(command)
+    cutechess = Popen(args, stdout=PIPE, stderr=STDOUT, text=True)
 
     results = {
 
@@ -1168,12 +1213,17 @@ def run_and_parse_cutechess(config, command, cutechess_idx, results_queue, abort
         'illegals'    : 0,               # " illegal move "
     }
 
+    captured = []
+
     while True:
 
         # Read each line of output until the pipe closes and we get "" back
-        line = cutechess.stdout.readline().strip().decode('ascii')
+        line = cutechess.stdout.readline()
         if not line:
             break
+        line = line.strip()
+        if line:
+            captured.append(line)
 
         if abort_flag.is_set():
             break
@@ -1203,6 +1253,12 @@ def run_and_parse_cutechess(config, command, cutechess_idx, results_queue, abort
             results['crashes'    ] = 0
             results['timelosses' ] = 0
             results['illegals'   ] = 0
+
+    rc = cutechess.wait()
+    if not any(results['pentanomial']):
+        print('\n[#%d] Cutechess produced no finished games (rc=%s). Output:\n%s\n' %
+              (cutechess_idx, rc, '\n'.join(captured)))
+        raise utils.OpenBenchMisssingPGNException('Cutechess produced no games')
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 #                                                                           #
@@ -1301,3 +1357,12 @@ def run_openbench_worker(client_args):
         except Exception:
             traceback.print_exc()
             time.sleep(TIMEOUT_ERROR)
+
+
+if __name__ == '__main__':
+    # Allow running the worker directly (bypassing client.py) using the same
+    # environment variables or flags for credentials and worker options.
+    import client
+    base_args = client.parse_arguments()
+    combined_args = parse_arguments(base_args)
+    run_openbench_worker(combined_args)

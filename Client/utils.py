@@ -144,10 +144,22 @@ def credentialed_request(server, username, password, endpoint):
 
 def read_git_credentials(engine):
     fname = 'credentials.%s' % (engine.replace(' ', '').lower())
-    if os.path.exists(fname):
-        with open(fname) as fin:
-            return { 'Authorization' : 'token %s' % fin.readlines()[0].rstrip() }
-    raise OpenBenchMissingAPICredentialsException('%s not found' % fname)
+    # Look in common locations: current dir (Client), alongside this file, then server Config/.
+    candidate_dirs = [
+        os.getcwd(),
+        os.path.dirname(os.path.abspath(__file__)),
+        os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'Config')),
+    ]
+    for directory in candidate_dirs:
+        fpath = os.path.join(directory, fname)
+        if os.path.exists(fpath):
+            with open(fpath) as fin:
+                return { 'Authorization' : 'token %s' % fin.readlines()[0].rstrip() }
+    # Allow overriding via env for quick tests.
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GITHUB_PAT')
+    if token:
+        return { 'Authorization' : 'token %s' % token }
+    raise OpenBenchMissingAPICredentialsException('%s not found in %s' % (fname, candidate_dirs))
 
 
 def engine_binary_name(engine, commit_sha, net_path, private):
@@ -309,6 +321,78 @@ def download_network(server, username, password, engine, net_name, net_sha, net_
         os.remove(net_path)
         raise OpenBenchCorruptedNetworkException('Invalid SHA for %s' % (net_name))
 
+def _download_zip_with_fallback(engine, source, branch, headers, target_path):
+    """
+    Try to download a GitHub archive zip; if the payload is not a zip, retry
+    via the GitHub API zipball endpoint. Supports plain repo URLs by
+    constructing the archive/zipball for the given branch.
+    """
+    def save_and_check(resp):
+        if resp.status_code != 200:
+            return False
+        with open(target_path, 'wb') as zip_file:
+            zip_file.write(resp.content)
+        try:
+            with zipfile.ZipFile(target_path, 'r'):
+                return True
+        except zipfile.BadZipFile:
+            return False
+
+    # Normalize branch name
+    branch = branch or 'main'
+
+    candidates = []
+
+    # If source already looks like an archive link, try it directly
+    candidates.append(source)
+
+    # If source is a repo root, construct archive + api zipball URLs
+    try:
+        ref = branch
+        base = source.split('/archive/')[0]
+        if base.endswith('.git'):
+            base = base[:-4]
+        if 'github.com' in base and '/archive/' not in source:
+            api_base = base.replace('https://github.com', 'https://api.github.com/repos')
+            # requested branch
+            candidates.append(path_join(base, 'archive', f'refs/heads/{ref}.zip'))
+            candidates.append(path_join(api_base, 'zipball', ref))
+            # common fallback branch
+            candidates.append(path_join(base, 'archive', 'refs/heads/master.zip'))
+            candidates.append(path_join(api_base, 'zipball', 'master'))
+            # default branch from repo metadata, if available
+            try:
+                meta = requests.get(api_base, headers=headers).json()
+                default_ref = meta.get('default_branch', None)
+                if default_ref:
+                    candidates.append(path_join(base, 'archive', f'refs/heads/{default_ref}.zip'))
+                    candidates.append(path_join(api_base, 'zipball', default_ref))
+            except Exception:
+                pass
+        elif 'github.com' in base:
+            # Source already had archive path; also try api zipball
+            api_base = base.replace('https://github.com', 'https://api.github.com/repos')
+            candidates.append(path_join(api_base, 'zipball', ref))
+    except Exception:
+        pass
+
+    last_resp = None
+    for url in candidates:
+        try:
+            resp = requests.get(url, headers=headers)
+            last_resp = resp
+            if save_and_check(resp):
+                return
+        except Exception:
+            continue
+
+    # If we reach here, nothing worked
+    raise OpenBenchBuildFailedException(
+        f'Failed to download zip for {engine} (status {getattr(last_resp, "status_code", "?")})',
+        last_resp.text if hasattr(last_resp, 'text') else ''
+    )
+
+
 def download_public_engine(engine, net_path, branch, source, make_path, out_path, compiler=None):
 
     # Check to see if we already have the binary
@@ -321,20 +405,55 @@ def download_public_engine(engine, net_path, branch, source, make_path, out_path
 
         print('Building [%s-%s]' % (engine, branch))
 
-        # Download the zip file from Github
-        zip_path = os.path.join(temp_dir, '%s-tmp' % (engine))
-        with open(zip_path, 'wb') as zip_file:
-            zip_file.write(requests.get(source).content)
+        # Optional auth for private repos
+        headers = {}
+        token = None
+        try:
+            headers = read_git_credentials(engine)
+            print('Using credentials for %s' % engine)
+            token = headers.get('Authorization', '').replace('token ', '').strip()
+        except Exception:
+            pass
 
-        # Unzip the engine to a directory called <engine>
-        unzip_path = os.path.join(temp_dir, engine)
-        with zipfile.ZipFile(zip_path, 'r') as zip_file:
-            zip_file.extractall(unzip_path)
+        src_path = None
+        try:
+            # Download the zip file from Github (with fallback)
+            zip_path = os.path.join(temp_dir, '%s-tmp' % (engine))
+            _download_zip_with_fallback(engine, source, branch, headers, zip_path)
 
-        # Rename the Root folder for ease of conventions
-        unzip_root = os.path.join(unzip_path, os.listdir(unzip_path)[0])
-        src_path   = os.path.join(unzip_path, '%s-tmp' % (engine))
-        os.rename(unzip_root, src_path)
+            # Unzip the engine to a directory called <engine>
+            unzip_path = os.path.join(temp_dir, engine)
+            with zipfile.ZipFile(zip_path, 'r') as zip_file:
+                zip_file.extractall(unzip_path)
+
+            # Rename the Root folder for ease of conventions
+            unzip_root = os.path.join(unzip_path, os.listdir(unzip_path)[0])
+            src_path   = os.path.join(unzip_path, '%s-tmp' % (engine))
+            os.rename(unzip_root, src_path)
+        except OpenBenchBuildFailedException as dl_error:
+            # Fallback: git clone with token if available
+            try:
+                if token and 'github.com/' in source:
+                    owner_repo = source.split('github.com/')[-1].split('/')[0:2]
+                    if len(owner_repo) == 2:
+                        owner, repo = owner_repo
+                        repo = repo.replace('.git', '')
+                        clone_url = f'https://x-access-token:{token}@github.com/{owner}/{repo}.git'
+                        clone_path = os.path.join(temp_dir, '%s-git' % engine)
+                        result = subprocess.run(
+                            ['git', 'clone', '--depth', '1', '--branch', branch or 'main', clone_url, clone_path],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                        )
+                        if result.returncode == 0:
+                            src_path = clone_path
+                        else:
+                            raise OpenBenchBuildFailedException('Git clone failed', result.stderr.decode('utf-8'))
+                if src_path is None:
+                    raise dl_error
+            except Exception as git_error:
+                if isinstance(git_error, OpenBenchBuildFailedException):
+                    raise git_error
+                raise dl_error
 
         # Prepare the MAKEFILE command
         make_path = os.path.join(src_path, make_path)
